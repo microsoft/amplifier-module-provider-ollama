@@ -845,6 +845,99 @@ class OllamaProvider:
         self._model_ctx_cache[model] = DEFAULT_CONTEXT_LENGTH
         return DEFAULT_CONTEXT_LENGTH
 
+    @staticmethod
+    def _strip_media_for_budget(value: Any) -> Any:
+        if isinstance(value, dict):
+            btype = value.get("type")
+            if btype == "image" and isinstance(value.get("source"), dict):
+                return {"type": "image"}
+            if btype == "image_url" and "image_url" in value:
+                return {"type": "image_url"}
+            return {k: OllamaProvider._strip_media_for_budget(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [OllamaProvider._strip_media_for_budget(item) for item in value]
+        return value
+
+    def _build_budget_decision(
+        self,
+        request: ChatRequest,
+        *,
+        context_window: int,
+        context_estimate: int,
+        options: dict[str, Any],
+    ) -> dict[str, Any]:
+        import json
+        import math
+
+        req_out = request.max_output_tokens or options.get("max_output_tokens") or options.get("max_tokens")
+        default_out = min(self.max_tokens, max(1, context_window // 4))
+        output_reserve = (
+            int(req_out)
+            if isinstance(req_out, int) and not isinstance(req_out, bool) and req_out > 0
+            else default_out
+        )
+        allowance = max(1, context_window - output_reserve)
+        sanitized = self._strip_media_for_budget(request.model_dump(mode="json", exclude_none=True))
+        serialized = len(json.dumps(sanitized, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        estimated = max(context_estimate, math.ceil(serialized / 3.0))
+        if estimated <= allowance:
+            target = context_estimate
+        elif context_estimate <= 0:
+            target = 0
+        else:
+            target = min(
+                context_estimate - 1,
+                max(1, math.floor(context_estimate * allowance / estimated) - 1),
+            )
+        return {
+            "estimated_input_tokens": max(0, int(estimated)),
+            "input_limit_tokens": int(allowance),
+            "max_output_tokens": int(output_reserve),
+            "context_token_budget": max(0, int(target)),
+            "context_window_tokens": int(context_window),
+        }
+
+    def request_budget(
+        self,
+        request: ChatRequest,
+        *,
+        context_estimate: int,
+        request_options: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any] | Any:
+        """Return preflight input budget using num_ctx or cached/queried /api/show."""
+        if isinstance(context_estimate, bool) or not isinstance(context_estimate, int) or context_estimate < 0:
+            raise ValueError("context_estimate must be a nonnegative integer")
+        options: dict[str, Any] = dict(request_options or {})
+        options.update(kwargs)
+        model = str(request.model or options.get("model") or self.default_model)
+        if self.num_ctx > 0:
+            return self._build_budget_decision(
+                request,
+                context_window=self.num_ctx,
+                context_estimate=context_estimate,
+                options=options,
+            )
+        cached = self._model_ctx_cache.get(model)
+        if cached is not None:
+            return self._build_budget_decision(
+                request,
+                context_window=cached,
+                context_estimate=context_estimate,
+                options=options,
+            )
+
+        async def _probe_and_decide() -> dict[str, Any]:
+            ctx_len = await self._get_model_context_length(model)
+            return self._build_budget_decision(
+                request,
+                context_window=ctx_len,
+                context_estimate=context_estimate,
+                options=options,
+            )
+
+        return _probe_and_decide()
+
     async def complete(self, request: ChatRequest, **kwargs) -> OllamaChatResponse:
         """
         Generate completion from ChatRequest.
