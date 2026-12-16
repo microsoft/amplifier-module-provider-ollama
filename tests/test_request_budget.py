@@ -63,18 +63,30 @@ async def test_ollama_request_budget_lazily_queries_show_when_num_ctx_unset() ->
     assert second["context_window_tokens"] == 131072
 
 
-def test_ollama_request_budget_matches_build_options_output_and_model_precedence() -> None:
-    """request_budget must reserve full self.max_tokens (matching num_predict) and kwargs model."""
-    provider = OllamaProvider(
+def test_ollama_request_budget_caps_output_reserve_for_small_num_ctx() -> None:
+    """Small num_ctx windows (4096/8192) must never starve input_limit_tokens to 1."""
+    provider_4k = OllamaProvider(
         host="http://127.0.0.1:11434",
-        config={"default_model": "qwen3:32b", "num_ctx": 8192, "max_tokens": 4096},
+        config={"default_model": "qwen3:32b", "num_ctx": 4096, "max_tokens": 4096},
     )
     req = ChatRequest(
         messages=[Message(role="user", content="hello")],
         model="ignored-request-model",
     )
-    decision = provider.request_budget(req, context_estimate=50)
-    assert not inspect.isawaitable(decision)
-    # Must reserve full 4096 (not capped to 8192 // 4 = 2048) to match _build_options().
-    assert decision["max_output_tokens"] == 4096
-    assert decision["input_limit_tokens"] == 8192 - 4096
+    d_4k = provider_4k.request_budget(req, context_estimate=50)
+    assert not inspect.isawaitable(d_4k)
+    assert d_4k["max_output_tokens"] == 1024
+    assert d_4k["input_limit_tokens"] == 3072
+
+    provider_8k = OllamaProvider(
+        host="http://127.0.0.1:11434",
+        config={"default_model": "qwen3:32b", "num_ctx": 8192, "max_tokens": 4096},
+    )
+    req_8k_summary = ChatRequest(
+        messages=[Message(role="user", content="summarize")],
+        max_output_tokens=8192,
+    )
+    d_8k = provider_8k.request_budget(req_8k_summary, context_estimate=50)
+    assert not inspect.isawaitable(d_8k)
+    assert d_8k["max_output_tokens"] == 2048
+    assert d_8k["input_limit_tokens"] == 6144
