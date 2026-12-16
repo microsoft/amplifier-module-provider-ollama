@@ -63,8 +63,9 @@ async def test_ollama_request_budget_lazily_queries_show_when_num_ctx_unset() ->
     assert second["context_window_tokens"] == 131072
 
 
-def test_ollama_request_budget_caps_output_reserve_for_small_num_ctx() -> None:
-    """Small num_ctx windows (4096/8192) must never starve input_limit_tokens to 1."""
+@pytest.mark.asyncio
+async def test_ollama_request_budget_caps_output_consistently_with_build_options_and_summary_fit() -> None:
+    """Small num_ctx windows (4096/8192) must satisfy portable summary fit AND match _build_options."""
     provider_4k = OllamaProvider(
         host="http://127.0.0.1:11434",
         config={"default_model": "qwen3:32b", "num_ctx": 4096, "max_tokens": 4096},
@@ -75,10 +76,11 @@ def test_ollama_request_budget_caps_output_reserve_for_small_num_ctx() -> None:
     )
     d_4k = provider_4k.request_budget(req, context_estimate=50)
     assert not inspect.isawaitable(d_4k)
-    # Input reserve is capped at window // 4 so input_limit_tokens stays 3072,
-    # while max_output_tokens still accurately reports the effective num_predict cap.
-    assert d_4k["max_output_tokens"] == 4096
+    opts_4k = await provider_4k._build_options("qwen3:32b", req, {})
+    assert d_4k["max_output_tokens"] == 1024 == opts_4k["num_predict"]
     assert d_4k["input_limit_tokens"] == 3072
+    # Portable summary request_fits invariant: measured + max_output_tokens <= input_limit_tokens
+    assert d_4k["estimated_input_tokens"] + d_4k["max_output_tokens"] <= d_4k["input_limit_tokens"]
 
     provider_8k = OllamaProvider(
         host="http://127.0.0.1:11434",
@@ -90,5 +92,7 @@ def test_ollama_request_budget_caps_output_reserve_for_small_num_ctx() -> None:
     )
     d_8k = provider_8k.request_budget(req_8k_summary, context_estimate=50)
     assert not inspect.isawaitable(d_8k)
-    assert d_8k["max_output_tokens"] == 8192
+    opts_8k = await provider_8k._build_options("qwen3:32b", req_8k_summary, {})
+    assert d_8k["max_output_tokens"] == 2048 == opts_8k["num_predict"]
     assert d_8k["input_limit_tokens"] == 6144
+    assert d_8k["estimated_input_tokens"] + d_8k["max_output_tokens"] <= d_8k["input_limit_tokens"]

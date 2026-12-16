@@ -896,19 +896,18 @@ class OllamaProvider:
         import json
         import math
 
-        # Match _build_options() precedence: request.max_output_tokens -> kwargs max_tokens -> self.max_tokens.
-        # Unlike strict combined-window APIs, Ollama does not enforce prompt + num_predict <= num_ctx
-        # (and defaults to num_ctx=4096 with max_tokens=4096). Keep the input-reservation slice capped
-        # at context_window // 4 so small num_ctx windows never collapse input_limit_tokens to 1, while
-        # still reporting the true effective generation cap (num_predict) in max_output_tokens.
+        # Share the exact same bounded output cap with _build_options() so
+        # request_budget() and completion never drift and small num_ctx windows
+        # (4096 default / 8192 fallback) satisfy context-managed's request_fits
+        # check (measured + max_output_tokens <= input_limit_tokens).
         raw_out = request.max_output_tokens or options.get("max_tokens", self.max_tokens)
-        effective_max_output = (
+        requested_out = (
             int(raw_out)
             if isinstance(raw_out, int) and not isinstance(raw_out, bool) and raw_out > 0
             else self.max_tokens
         )
-        input_reserve = min(effective_max_output, max(1, context_window // 4))
-        allowance = max(1, context_window - input_reserve)
+        effective_max_output = min(requested_out, max(1, context_window // 4))
+        allowance = max(1, context_window - effective_max_output)
         sanitized = self._strip_media_for_budget(request.model_dump(mode="json", exclude_none=True))
         serialized = len(json.dumps(sanitized, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
         estimated = max(context_estimate, math.ceil(serialized / 3.0))
@@ -1043,6 +1042,14 @@ class OllamaProvider:
             options["num_ctx"] = self.num_ctx
         else:
             options["num_ctx"] = await self._get_model_context_length(model)
+
+        # Keep num_predict aligned with request_budget()'s bounded output cap when
+        # num_ctx is small (e.g. 4096/8192) unless caller explicitly overrides via extra_request_params.
+        if isinstance(options.get("num_ctx"), int) and options["num_ctx"] > 0:
+            if isinstance(options.get("num_predict"), int) and options["num_predict"] > 0:
+                options["num_predict"] = min(
+                    options["num_predict"], max(1, options["num_ctx"] // 4)
+                )
 
         if self.extra_request_params:
             options.update(self.extra_request_params)
