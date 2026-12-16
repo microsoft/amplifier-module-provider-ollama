@@ -898,16 +898,17 @@ class OllamaProvider:
 
         # Match _build_options() precedence: request.max_output_tokens -> kwargs max_tokens -> self.max_tokens.
         # Unlike strict combined-window APIs, Ollama does not enforce prompt + num_predict <= num_ctx
-        # (and defaults to num_ctx=4096 with max_tokens=4096). Cap the reserved output slice to
-        # context_window // 4 so small num_ctx windows (4096/8192) never collapse input_limit_tokens to 1.
+        # (and defaults to num_ctx=4096 with max_tokens=4096). Keep the input-reservation slice capped
+        # at context_window // 4 so small num_ctx windows never collapse input_limit_tokens to 1, while
+        # still reporting the true effective generation cap (num_predict) in max_output_tokens.
         raw_out = request.max_output_tokens or options.get("max_tokens", self.max_tokens)
-        requested_out = (
+        effective_max_output = (
             int(raw_out)
             if isinstance(raw_out, int) and not isinstance(raw_out, bool) and raw_out > 0
             else self.max_tokens
         )
-        output_reserve = min(requested_out, max(1, context_window // 4))
-        allowance = max(1, context_window - output_reserve)
+        input_reserve = min(effective_max_output, max(1, context_window // 4))
+        allowance = max(1, context_window - input_reserve)
         sanitized = self._strip_media_for_budget(request.model_dump(mode="json", exclude_none=True))
         serialized = len(json.dumps(sanitized, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
         estimated = max(context_estimate, math.ceil(serialized / 3.0))
@@ -923,7 +924,7 @@ class OllamaProvider:
         return {
             "estimated_input_tokens": max(0, int(estimated)),
             "input_limit_tokens": int(allowance),
-            "max_output_tokens": int(output_reserve),
+            "max_output_tokens": int(effective_max_output),
             "context_token_budget": max(0, int(target)),
             "context_window_tokens": int(context_window),
         }

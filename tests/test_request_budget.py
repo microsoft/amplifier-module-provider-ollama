@@ -75,7 +75,9 @@ def test_ollama_request_budget_caps_output_reserve_for_small_num_ctx() -> None:
     )
     d_4k = provider_4k.request_budget(req, context_estimate=50)
     assert not inspect.isawaitable(d_4k)
-    assert d_4k["max_output_tokens"] == 1024
+    # Input reserve is capped at window // 4 so input_limit_tokens stays 3072,
+    # while max_output_tokens still accurately reports the effective num_predict cap.
+    assert d_4k["max_output_tokens"] == 4096
     assert d_4k["input_limit_tokens"] == 3072
 
     provider_8k = OllamaProvider(
@@ -88,5 +90,5 @@ def test_ollama_request_budget_caps_output_reserve_for_small_num_ctx() -> None:
     )
     d_8k = provider_8k.request_budget(req_8k_summary, context_estimate=50)
     assert not inspect.isawaitable(d_8k)
-    assert d_8k["max_output_tokens"] == 2048
+    assert d_8k["max_output_tokens"] == 8192
     assert d_8k["input_limit_tokens"] == 6144
