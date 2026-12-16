@@ -845,6 +845,131 @@ class OllamaProvider:
         self._model_ctx_cache[model] = DEFAULT_CONTEXT_LENGTH
         return DEFAULT_CONTEXT_LENGTH
 
+    @staticmethod
+    def _strip_media_for_budget(dumped_request: Any) -> Any:
+        """Strip raw base64 media payloads strictly inside message content blocks."""
+        if not isinstance(dumped_request, dict):
+            return dumped_request
+        messages = dumped_request.get("messages")
+        if not isinstance(messages, list):
+            return dumped_request
+        new_messages = []
+        changed = False
+        for msg in messages:
+            if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+                new_messages.append(msg)
+                continue
+            new_parts = []
+            msg_changed = False
+            for part in msg["content"]:
+                if not isinstance(part, dict) or not isinstance(part.get("type"), str):
+                    new_parts.append(part)
+                    continue
+                btype = part["type"]
+                if btype == "image" and isinstance(part.get("source"), dict):
+                    src = part["source"]
+                    if isinstance(src.get("data"), str) and len(src["data"]) > 64:
+                        new_parts.append({**part, "source": {**src, "data": "<image_data>"}})
+                        msg_changed = True
+                    else:
+                        new_parts.append(part)
+                elif btype in {"image_url", "input_image"} and "image_url" in part:
+                    new_parts.append({**part, "image_url": "<image_url>"})
+                    msg_changed = True
+                else:
+                    new_parts.append(part)
+            if msg_changed:
+                changed = True
+                new_messages.append({**msg, "content": new_parts})
+            else:
+                new_messages.append(msg)
+        return {**dumped_request, "messages": new_messages} if changed else dumped_request
+
+    def _build_budget_decision(
+        self,
+        request: ChatRequest,
+        *,
+        context_window: int,
+        context_estimate: int,
+        options: dict[str, Any],
+    ) -> dict[str, Any]:
+        import json
+        import math
+
+        # Share the exact same bounded output cap with _build_options() so
+        # request_budget() and completion never drift and small num_ctx windows
+        # (4096 default / 8192 fallback) satisfy context-managed's request_fits
+        # check (measured + max_output_tokens <= input_limit_tokens).
+        raw_out = request.max_output_tokens or options.get("max_tokens", self.max_tokens)
+        requested_out = (
+            int(raw_out)
+            if isinstance(raw_out, int) and not isinstance(raw_out, bool) and raw_out > 0
+            else self.max_tokens
+        )
+        effective_max_output = min(requested_out, max(1, context_window // 4))
+        allowance = max(1, context_window - effective_max_output)
+        sanitized = self._strip_media_for_budget(request.model_dump(mode="json", exclude_none=True))
+        serialized = len(json.dumps(sanitized, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        estimated = max(context_estimate, math.ceil(serialized / 3.0))
+        if estimated <= allowance:
+            target = context_estimate
+        elif context_estimate <= 0:
+            target = 0
+        else:
+            target = min(
+                context_estimate - 1,
+                max(1, math.floor(context_estimate * allowance / estimated) - 1),
+            )
+        return {
+            "estimated_input_tokens": max(0, int(estimated)),
+            "input_limit_tokens": int(allowance),
+            "max_output_tokens": int(effective_max_output),
+            "context_token_budget": max(0, int(target)),
+            "context_window_tokens": int(context_window),
+        }
+
+    def request_budget(
+        self,
+        request: ChatRequest,
+        *,
+        context_estimate: int,
+        request_options: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any] | Any:
+        """Return preflight input budget using num_ctx or cached/queried /api/show."""
+        if isinstance(context_estimate, bool) or not isinstance(context_estimate, int) or context_estimate < 0:
+            raise ValueError("context_estimate must be a nonnegative integer")
+        options: dict[str, Any] = dict(request_options or {})
+        options.update(kwargs)
+        # Match complete() model resolution: kwargs/options["model"] -> self.default_model
+        model = str(options.get("model") or self.default_model)
+        if self.num_ctx > 0:
+            return self._build_budget_decision(
+                request,
+                context_window=self.num_ctx,
+                context_estimate=context_estimate,
+                options=options,
+            )
+        cached = self._model_ctx_cache.get(model)
+        if cached is not None:
+            return self._build_budget_decision(
+                request,
+                context_window=cached,
+                context_estimate=context_estimate,
+                options=options,
+            )
+
+        async def _probe_and_decide() -> dict[str, Any]:
+            ctx_len = await self._get_model_context_length(model)
+            return self._build_budget_decision(
+                request,
+                context_window=ctx_len,
+                context_estimate=context_estimate,
+                options=options,
+            )
+
+        return _probe_and_decide()
+
     async def complete(self, request: ChatRequest, **kwargs) -> OllamaChatResponse:
         """
         Generate completion from ChatRequest.
@@ -917,6 +1042,14 @@ class OllamaProvider:
             options["num_ctx"] = self.num_ctx
         else:
             options["num_ctx"] = await self._get_model_context_length(model)
+
+        # Keep num_predict aligned with request_budget()'s bounded output cap when
+        # num_ctx is small (e.g. 4096/8192) unless caller explicitly overrides via extra_request_params.
+        if isinstance(options.get("num_ctx"), int) and options["num_ctx"] > 0:
+            if isinstance(options.get("num_predict"), int) and options["num_predict"] > 0:
+                options["num_predict"] = min(
+                    options["num_predict"], max(1, options["num_ctx"] // 4)
+                )
 
         if self.extra_request_params:
             options.update(self.extra_request_params)
