@@ -61,3 +61,20 @@ async def test_ollama_request_budget_lazily_queries_show_when_num_ctx_unset() ->
     second = provider.request_budget(req, context_estimate=50)
     assert not inspect.isawaitable(second)
     assert second["context_window_tokens"] == 131072
+
+
+def test_ollama_request_budget_matches_build_options_output_and_model_precedence() -> None:
+    """request_budget must reserve full self.max_tokens (matching num_predict) and kwargs model."""
+    provider = OllamaProvider(
+        host="http://127.0.0.1:11434",
+        config={"default_model": "qwen3:32b", "num_ctx": 8192, "max_tokens": 4096},
+    )
+    req = ChatRequest(
+        messages=[Message(role="user", content="hello")],
+        model="ignored-request-model",
+    )
+    decision = provider.request_budget(req, context_estimate=50)
+    assert not inspect.isawaitable(decision)
+    # Must reserve full 4096 (not capped to 8192 // 4 = 2048) to match _build_options().
+    assert decision["max_output_tokens"] == 4096
+    assert decision["input_limit_tokens"] == 8192 - 4096

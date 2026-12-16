@@ -846,17 +846,44 @@ class OllamaProvider:
         return DEFAULT_CONTEXT_LENGTH
 
     @staticmethod
-    def _strip_media_for_budget(value: Any) -> Any:
-        if isinstance(value, dict):
-            btype = value.get("type")
-            if btype == "image" and isinstance(value.get("source"), dict):
-                return {"type": "image"}
-            if btype == "image_url" and "image_url" in value:
-                return {"type": "image_url"}
-            return {k: OllamaProvider._strip_media_for_budget(v) for k, v in value.items()}
-        if isinstance(value, list):
-            return [OllamaProvider._strip_media_for_budget(item) for item in value]
-        return value
+    def _strip_media_for_budget(dumped_request: Any) -> Any:
+        """Strip raw base64 media payloads strictly inside message content blocks."""
+        if not isinstance(dumped_request, dict):
+            return dumped_request
+        messages = dumped_request.get("messages")
+        if not isinstance(messages, list):
+            return dumped_request
+        new_messages = []
+        changed = False
+        for msg in messages:
+            if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+                new_messages.append(msg)
+                continue
+            new_parts = []
+            msg_changed = False
+            for part in msg["content"]:
+                if not isinstance(part, dict) or not isinstance(part.get("type"), str):
+                    new_parts.append(part)
+                    continue
+                btype = part["type"]
+                if btype == "image" and isinstance(part.get("source"), dict):
+                    src = part["source"]
+                    if isinstance(src.get("data"), str) and len(src["data"]) > 64:
+                        new_parts.append({**part, "source": {**src, "data": "<image_data>"}})
+                        msg_changed = True
+                    else:
+                        new_parts.append(part)
+                elif btype in {"image_url", "input_image"} and "image_url" in part:
+                    new_parts.append({**part, "image_url": "<image_url>"})
+                    msg_changed = True
+                else:
+                    new_parts.append(part)
+            if msg_changed:
+                changed = True
+                new_messages.append({**msg, "content": new_parts})
+            else:
+                new_messages.append(msg)
+        return {**dumped_request, "messages": new_messages} if changed else dumped_request
 
     def _build_budget_decision(
         self,
@@ -869,12 +896,12 @@ class OllamaProvider:
         import json
         import math
 
-        req_out = request.max_output_tokens or options.get("max_output_tokens") or options.get("max_tokens")
-        default_out = min(self.max_tokens, max(1, context_window // 4))
+        # Match _build_options() precedence: request.max_output_tokens -> kwargs max_tokens -> self.max_tokens
+        raw_out = request.max_output_tokens or options.get("max_tokens", self.max_tokens)
         output_reserve = (
-            int(req_out)
-            if isinstance(req_out, int) and not isinstance(req_out, bool) and req_out > 0
-            else default_out
+            int(raw_out)
+            if isinstance(raw_out, int) and not isinstance(raw_out, bool) and raw_out > 0
+            else self.max_tokens
         )
         allowance = max(1, context_window - output_reserve)
         sanitized = self._strip_media_for_budget(request.model_dump(mode="json", exclude_none=True))
@@ -910,7 +937,8 @@ class OllamaProvider:
             raise ValueError("context_estimate must be a nonnegative integer")
         options: dict[str, Any] = dict(request_options or {})
         options.update(kwargs)
-        model = str(request.model or options.get("model") or self.default_model)
+        # Match complete() model resolution: kwargs/options["model"] -> self.default_model
+        model = str(options.get("model") or self.default_model)
         if self.num_ctx > 0:
             return self._build_budget_decision(
                 request,
